@@ -1,6 +1,31 @@
 #pragma once
 #include "PluginProcessor.h"
 
+// Cuadricula del secuenciador: barras de volumen + fila de modos de tiempo
+class StepGrid : public juce::Component, private juce::Timer
+{
+public:
+    explicit StepGrid (GlitchForgeProcessor&);
+    ~StepGrid() override { stopTimer(); }
+
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+
+    void randomize();
+    void clearPattern();
+
+private:
+    void timerCallback() override { repaint(); }
+    void setVolFromMouse (const juce::MouseEvent&);
+    static void setNorm (juce::RangedAudioParameter*, float norm);
+
+    GlitchForgeProcessor& proc;
+    juce::AudioParameterFloat* vols[GlitchForgeProcessor::numSteps] {};
+    juce::AudioParameterChoice* modes[GlitchForgeProcessor::numSteps] {};
+    juce::Random rng;
+};
+
 class GlitchForgeEditor : public juce::AudioProcessorEditor
 {
 public:
@@ -31,11 +56,16 @@ private:
 
     juce::OwnedArray<Knob> knobs;
     juce::OwnedArray<juce::TextButton> toggles;
-    std::vector<std::unique_ptr<BA>> toggleAtts;
 
-    juce::ComboBox rateBox, repBox;
-    juce::Label rateLabel, repLabel;
-    std::unique_ptr<CA> rateAtt, repAtt;
+    juce::ComboBox rateBox, repBox, stepBox;
+    juce::Label rateLabel, repLabel, stepLabel;
+    juce::TextButton seqButton { "SEQUENCER ON" };
+    juce::TextButton randBtn { "RANDOMIZE" }, clrBtn { "CLEAR" };
+    StepGrid grid;
+
+    std::vector<std::unique_ptr<BA>> toggleAtts;
+    std::unique_ptr<CA> rateAtt, repAtt, stepAtt;
+    std::unique_ptr<BA> seqAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GlitchForgeEditor)
 };

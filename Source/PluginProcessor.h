@@ -33,13 +33,21 @@ public:
 
     juce::AudioProcessorValueTreeState apvts;
 
+    // paso actual del secuenciador (para la interfaz); -1 si esta apagado
+    std::atomic<int> currentStep { -1 };
+
+    static constexpr int numSteps = 16;
+
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
     enum Mode { None = 0, Stutter, Reverse, HalfSpeed, PitchUp, TapeStop, Scatter, Gate };
+    enum SeqMode { SNormal = 0, SSlow, SFast, SReverse, SStutter, SStretch, SStop };
 
     void startSlice (int sliceLen);
+    void startStep (int stepLen);
     float readRing (int ch, double pos) const;
+    double stretchPos (int n) const { return stretchBase + (double) n * stretchRate; }
 
     std::vector<float> ring[2];
     int64_t ringMask = 0;
@@ -49,10 +57,27 @@ private:
     int sliceCounter = 0;
     juce::Random rng;
 
+    // --- modo aleatorio ---
     Mode curMode = None;
     int64_t sliceStartAbs = 0;
     int stutterLen = 64;
     int scatterOffset = 0;
+
+    // --- secuenciador ---
+    int stepIndex = numSteps - 1;
+    int stepCounter = 1 << 30;
+    int seqMode = SNormal;
+    int64_t stepStartAbs = 0;
+    int seqStutterLen = 64;
+    float gateGain = 1.0f;
+
+    // granos del time-stretch
+    double stretchBase = 0.0, stretchRate = 1.0;
+    double gPos[2] { 0.0, 0.0 };
+    int gAge[2] { 0, 0 };
+    int grainSize = 2048;
+    int hopCountdown = 0;
+    int nextVoice = 0;
 
     // estado de los efectos de sonido
     float held[2] { 0.f, 0.f };
@@ -78,6 +103,14 @@ private:
     std::atomic<float>* pFilter   = nullptr;
     std::atomic<float>* pMix      = nullptr;
     std::atomic<float>* pOut      = nullptr;
+
+    std::atomic<float>* pSeqOn      = nullptr;
+    std::atomic<float>* pStepDiv    = nullptr;
+    std::atomic<float>* pStretch    = nullptr;
+    std::atomic<float>* pGateLen    = nullptr;
+    std::atomic<float>* pGateSmooth = nullptr;
+    std::atomic<float>* pStepVol[numSteps] {};
+    std::atomic<float>* pStepMode[numSteps] {};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GlitchForgeProcessor)
 };

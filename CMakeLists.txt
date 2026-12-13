@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 # Runtime estatico: el usuario no necesita instalar nada extra en Windows
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(GlitchForge VERSION 1.1.0)
+project(GlitchForge VERSION 1.2.0)
 
 include(FetchContent)
 FetchContent_Declare(JUCE

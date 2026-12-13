@@ -39,6 +39,29 @@ AudioProcessorValueTreeState::ParameterLayout GlitchForgeProcessor::createLayout
     p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "out", 1 }, "Output dB",
                  NormalisableRange<float> (-24.f, 12.f, 0.1f), 0.f));
 
+    // --- secuenciador ---
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "seqon", 1 }, "Sequencer", true));
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "stepdiv", 1 }, "Step Rate",
+                 StringArray { "1/4", "1/8", "1/16", "1/32" }, 2));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "stretch", 1 }, "Stretch",
+                 NormalisableRange<float> (0.25f, 2.0f, 0.01f), 0.5f));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "gatelen", 1 }, "Gate Length",
+                 NormalisableRange<float> (0.05f, 1.0f, 0.01f), 1.0f));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "gatesmooth", 1 }, "Gate Smooth",
+                 NormalisableRange<float> (0.5f, 50.f, 0.1f, 0.5f), 3.0f));
+
+    static const int defaultModes[numSteps] = { 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 6, 5 };
+    for (int i = 0; i < numSteps; ++i)
+    {
+        p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "vol" + String (i), 1 },
+                     "Step " + String (i + 1) + " Volume",
+                     NormalisableRange<float> (0.f, 1.f, 0.01f), 1.0f));
+        p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "mode" + String (i), 1 },
+                     "Step " + String (i + 1) + " Mode",
+                     StringArray { "Normal", "Slow", "Fast", "Reverse", "Stutter", "Stretch", "Tape Stop" },
+                     defaultModes[i]));
+    }
+
     return { p.begin(), p.end() };
 }
 
@@ -66,6 +89,17 @@ GlitchForgeProcessor::GlitchForgeProcessor()
     pFilter    = apvts.getRawParameterValue ("filter");
     pMix       = apvts.getRawParameterValue ("mix");
     pOut       = apvts.getRawParameterValue ("out");
+
+    pSeqOn      = apvts.getRawParameterValue ("seqon");
+    pStepDiv    = apvts.getRawParameterValue ("stepdiv");
+    pStretch    = apvts.getRawParameterValue ("stretch");
+    pGateLen    = apvts.getRawParameterValue ("gatelen");
+    pGateSmooth = apvts.getRawParameterValue ("gatesmooth");
+    for (int i = 0; i < numSteps; ++i)
+    {
+        pStepVol[i]  = apvts.getRawParameterValue ("vol" + String (i));
+        pStepMode[i] = apvts.getRawParameterValue ("mode" + String (i));
+    }
 }
 
 bool GlitchForgeProcessor::isBusesLayoutSupported (const BusesLayout& l) const
@@ -86,6 +120,11 @@ void GlitchForgeProcessor::prepareToPlay (double sampleRate, int)
     writeAbs = 0;
     sliceCounter = 1 << 30;
     curMode = None;
+    stepIndex = numSteps - 1;
+    stepCounter = 1 << 30;
+    seqMode = SNormal;
+    gateGain = 1.0f;
+    gAge[0] = gAge[1] = 1 << 30;
     held[0] = held[1] = 0.f;
     lpZ[0] = lpZ[1] = 0.f;
     dsCount = 0;
@@ -128,6 +167,32 @@ void GlitchForgeProcessor::startSlice (int sliceLen)
     stutterLen = jmax (64, sliceLen / reps);
 }
 
+void GlitchForgeProcessor::startStep (int stepLen)
+{
+    currentStep.store (stepIndex);
+    stepStartAbs = writeAbs - stepCounter;
+    seqMode = jlimit (0, 6, (int) pStepMode[stepIndex]->load());
+
+    int reps = 1 << (int) pRepeats->load();
+    seqStutterLen = jmax (64, stepLen / reps);
+
+    if (seqMode == SStretch)
+    {
+        stretchRate = (double) pStretch->load();
+        stretchBase = (double) stepStartAbs - (double) stepLen * jmax (1.0, stretchRate);
+        grainSize = jmax (256, jmin ((int) (0.05 * sr), stepLen / 2));
+
+        // dos granos solapados al 50% para que arranque sin hueco
+        double p0 = stretchPos (stepCounter);
+        gPos[0] = p0 - (double) (grainSize / 2);
+        gAge[0] = grainSize / 2;
+        gPos[1] = p0;
+        gAge[1] = 0;
+        hopCountdown = grainSize / 2;
+        nextVoice = 0;
+    }
+}
+
 void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
 {
     ScopedNoDenormals noDenormals;
@@ -146,21 +211,58 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
         }
     if (bpm < 20.0) bpm = 120.0;
 
-    static const double beatsPerSlice[] = { 1.0, 0.5, 0.25, 0.125 };
-    const double sliceBeats = beatsPerSlice[jlimit (0, 3, (int) pDivision->load())];
+    static const double beatsTable[] = { 1.0, 0.5, 0.25, 0.125 };
+    const bool seqOn = pSeqOn->load() > 0.5f;
+
+    // --- tiempos del modo aleatorio ---
+    const double sliceBeats = beatsTable[jlimit (0, 3, (int) pDivision->load())];
     const int maxSlice = (int) (ringMask / 2) - 8;
     const int sliceLen = jlimit (256, maxSlice, (int) (60.0 / bpm * sr * sliceBeats));
 
-    if (playing && havePpq)
+    // --- tiempos del secuenciador ---
+    const double stepBeats = beatsTable[jlimit (0, 3, (int) pStepDiv->load())];
+    const int maxStep = (int) (ringMask / 4) - 8;
+    const int stepLen = jlimit (256, maxStep, (int) (60.0 / bpm * sr * stepBeats));
+
+    if (seqOn)
     {
-        double frac = std::fmod (ppq / sliceBeats, 1.0);
-        if (frac < 0.0) frac += 1.0;
-        int expected = (int) (frac * sliceLen);
-        int diff = expected - sliceCounter;
-        if (diff >  sliceLen / 2) diff -= sliceLen;
-        if (diff < -sliceLen / 2) diff += sliceLen;
-        if (sliceCounter < sliceLen && std::abs (diff) > 64)
-            sliceCounter = expected;
+        if (playing && havePpq)
+        {
+            double total = ppq / stepBeats;
+            double fl = std::floor (total);
+            double frac = total - fl;
+            int idx = (int) std::fmod (fl, (double) numSteps);
+            if (idx < 0) idx += numSteps;
+            int expectedCounter = jlimit (0, stepLen - 1, (int) (frac * stepLen));
+
+            const int64_t patLen = (int64_t) numSteps * stepLen;
+            int64_t expected = (int64_t) idx * stepLen + expectedCounter;
+            int64_t ours = (int64_t) stepIndex * stepLen + stepCounter;
+            int64_t diff = ((expected - ours) % patLen + patLen) % patLen;
+            if (diff > patLen / 2) diff -= patLen;
+
+            if (stepCounter < stepLen && std::llabs (diff) > 64)
+            {
+                stepIndex = idx;
+                stepCounter = expectedCounter;
+                startStep (stepLen);
+            }
+        }
+    }
+    else
+    {
+        currentStep.store (-1);
+        if (playing && havePpq)
+        {
+            double frac = std::fmod (ppq / sliceBeats, 1.0);
+            if (frac < 0.0) frac += 1.0;
+            int expected = (int) (frac * sliceLen);
+            int diff = expected - sliceCounter;
+            if (diff >  sliceLen / 2) diff -= sliceLen;
+            if (diff < -sliceLen / 2) diff += sliceLen;
+            if (sliceCounter < sliceLen && std::abs (diff) > 64)
+                sliceCounter = expected;
+        }
     }
 
     const float mix = pMix->load();
@@ -169,7 +271,6 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
     const int bits = (int) pBits->load();
     const float levels = (float) (1 << (bits - 1));
     const bool crush = bits < 16;
-
     const int dsFactor = jmax (1, (int) pCrushRate->load());
 
     const float drive = pDrive->load();
@@ -183,11 +284,45 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
     const bool useLP = cutoff < 19500.0f;
     const float lpA = 1.0f - std::exp (-MathConstants<float>::twoPi * cutoff / (float) sr);
 
+    const float gateLenFrac = pGateLen->load();
+    const float smoothMs = jmax (0.5f, pGateSmooth->load());
+    const float gateCoef = 1.0f - std::exp (-1.0f / (smoothMs * 0.001f * (float) sr));
+
     const int fade = 128;
+
+    auto applyFx = [&] (int ch, float w, bool tick, float rmv) -> float
+    {
+        if (dsFactor > 1)
+        {
+            if (tick) held[ch] = w;
+            w = held[ch];
+        }
+        if (crush)
+            w = std::round (w * levels) / levels;
+        if (ringAmt > 0.0f)
+            w = w * (1.0f - ringAmt) + w * rmv * ringAmt;
+        if (drive > 0.0f)
+            w = std::tanh (w * dGain) * dNorm;
+        if (useLP)
+        {
+            lpZ[ch] += lpA * (w - lpZ[ch]);
+            w = lpZ[ch];
+        }
+        return w;
+    };
 
     for (int i = 0; i < numSamples; ++i)
     {
-        if (sliceCounter >= sliceLen)
+        if (seqOn)
+        {
+            if (stepCounter >= stepLen)
+            {
+                stepCounter = 0;
+                stepIndex = (stepIndex + 1) % numSteps;
+                startStep (stepLen);
+            }
+        }
+        else if (sliceCounter >= sliceLen)
         {
             sliceCounter = 0;
             startSlice (sliceLen);
@@ -209,92 +344,173 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
         if (ringPhase > MathConstants<double>::twoPi)
             ringPhase -= MathConstants<double>::twoPi;
 
-        float amount = 0.f;
-        float wet[2] = { dry[0], dry[1] };
+        float outS[2] = { dry[0], dry[1] };
 
-        if (curMode != None)
+        if (seqOn)
         {
-            const int n = sliceCounter;
-            amount = jmin (1.0f, (float) n / (float) fade,
-                                  (float) (sliceLen - n) / (float) fade) * mix;
+            // ================= SECUENCIADOR =================
+            const int n = stepCounter;
+            float wet[2] = { dry[0], dry[1] };
 
-            const int chunk = jmax (256, sliceLen / 4);
-            if (curMode == Scatter && (n % chunk) == 0)
-                scatterOffset = rng.nextInt (sliceLen);
+            if (seqMode != SNormal)
+            {
+                float win[2] = { 0.f, 0.f };
+                if (seqMode == SStretch)
+                {
+                    if (hopCountdown <= 0)
+                    {
+                        hopCountdown = grainSize / 2;
+                        int v = nextVoice;
+                        nextVoice ^= 1;
+                        gPos[v] = stretchPos (n);
+                        gAge[v] = 0;
+                    }
+                    --hopCountdown;
+                    for (int v = 0; v < 2; ++v)
+                        if (gAge[v] < grainSize)
+                            win[v] = 0.5f * (1.0f - std::cos (MathConstants<float>::twoPi
+                                                               * (float) gAge[v] / (float) grainSize));
+                }
+
+                for (int ch = 0; ch < numCh; ++ch)
+                {
+                    float w = 0.f;
+                    switch (seqMode)
+                    {
+                        case SSlow:
+                            w = readRing (ch, (double) (stepStartAbs - stepLen) + (double) n * 0.5);
+                            break;
+                        case SFast:
+                            w = readRing (ch, (double) (stepStartAbs - 2 * stepLen) + (double) n * 2.0);
+                            break;
+                        case SReverse:
+                            w = readRing (ch, (double) (stepStartAbs - stepLen + (stepLen - 1 - n)));
+                            break;
+                        case SStutter:
+                        {
+                            int pos = n % seqStutterLen;
+                            float e = jmin (1.0f, (float) pos / 32.0f,
+                                                  (float) (seqStutterLen - pos) / 32.0f);
+                            w = readRing (ch, (double) (stepStartAbs - seqStutterLen + pos)) * e;
+                            break;
+                        }
+                        case SStretch:
+                        {
+                            for (int v = 0; v < 2; ++v)
+                                if (gAge[v] < grainSize)
+                                {
+                                    double idx = jmin (gPos[v] + (double) gAge[v], (double) writeAbs);
+                                    w += readRing (ch, idx) * win[v];
+                                }
+                            break;
+                        }
+                        case SStop:
+                        {
+                            double dn = (double) n;
+                            double p = dn - (dn * dn) / (2.0 * (double) stepLen);
+                            float env = 1.0f - (float) n / (float) stepLen * 0.3f;
+                            w = readRing (ch, (double) (stepStartAbs - stepLen) + p) * env;
+                            break;
+                        }
+                        default:
+                            w = dry[ch];
+                            break;
+                    }
+                    wet[ch] = applyFx (ch, w, dsTick, rm);
+                }
+
+                if (seqMode == SStretch)
+                    for (int v = 0; v < 2; ++v)
+                        if (gAge[v] < grainSize) ++gAge[v];
+            }
+
+            // gating ritmico + volumen del paso
+            const float open = ((float) n < gateLenFrac * (float) stepLen) ? 1.0f : 0.0f;
+            const float target = pStepVol[stepIndex]->load() * open;
+            gateGain += (target - gateGain) * gateCoef;
 
             for (int ch = 0; ch < numCh; ++ch)
             {
-                float w = 0.f;
-                switch (curMode)
-                {
-                    case Stutter:
-                    {
-                        int pos = n % stutterLen;
-                        float loopEnv = jmin (1.0f, (float) pos / 32.0f,
-                                                    (float) (stutterLen - pos) / 32.0f);
-                        w = readRing (ch, (double) (sliceStartAbs - stutterLen + pos)) * loopEnv;
-                        break;
-                    }
-                    case Reverse:
-                        w = readRing (ch, (double) (sliceStartAbs - sliceLen + (sliceLen - 1 - n)));
-                        break;
-                    case HalfSpeed:
-                        w = readRing (ch, (double) (sliceStartAbs - sliceLen) + (double) n * 0.5);
-                        break;
-                    case PitchUp:
-                        w = readRing (ch, (double) (sliceStartAbs - 2 * sliceLen) + (double) n * 2.0);
-                        break;
-                    case TapeStop:
-                    {
-                        double dn = (double) n;
-                        double p = dn - (dn * dn) / (2.0 * (double) sliceLen);
-                        float env = 1.0f - (float) n / (float) sliceLen * 0.3f;
-                        w = readRing (ch, (double) (sliceStartAbs - sliceLen) + p) * env;
-                        break;
-                    }
-                    case Scatter:
-                    {
-                        int pos = n % chunk;
-                        float e = jmin (1.0f, (float) pos / 32.0f, (float) (chunk - pos) / 32.0f);
-                        int off = (scatterOffset + pos) % sliceLen;
-                        w = readRing (ch, (double) (sliceStartAbs - sliceLen + off)) * e;
-                        break;
-                    }
-                    case Gate:
-                    default:
-                        w = 0.f;
-                        break;
-                }
-
-                // --- efectos de sonido sobre la parte glitcheada ---
-                if (dsFactor > 1)
-                {
-                    if (dsTick) held[ch] = w;
-                    w = held[ch];
-                }
-                if (crush)
-                    w = std::round (w * levels) / levels;
-                if (ringAmt > 0.0f)
-                    w = w * (1.0f - ringAmt) + w * rm * ringAmt;
-                if (drive > 0.0f)
-                    w = std::tanh (w * dGain) * dNorm;
-                if (useLP)
-                {
-                    lpZ[ch] += lpA * (w - lpZ[ch]);
-                    w = lpZ[ch];
-                }
-                wet[ch] = w;
+                float mixed = dry[ch] + (wet[ch] - dry[ch]) * mix;
+                outS[ch] = mixed * gateGain;
             }
+
+            ++stepCounter;
+        }
+        else
+        {
+            // ================= MODO ALEATORIO =================
+            float amount = 0.f;
+            float wet[2] = { dry[0], dry[1] };
+
+            if (curMode != None)
+            {
+                const int n = sliceCounter;
+                amount = jmin (1.0f, (float) n / (float) fade,
+                                      (float) (sliceLen - n) / (float) fade) * mix;
+
+                const int chunk = jmax (256, sliceLen / 4);
+                if (curMode == Scatter && (n % chunk) == 0)
+                    scatterOffset = rng.nextInt (sliceLen);
+
+                for (int ch = 0; ch < numCh; ++ch)
+                {
+                    float w = 0.f;
+                    switch (curMode)
+                    {
+                        case Stutter:
+                        {
+                            int pos = n % stutterLen;
+                            float loopEnv = jmin (1.0f, (float) pos / 32.0f,
+                                                        (float) (stutterLen - pos) / 32.0f);
+                            w = readRing (ch, (double) (sliceStartAbs - stutterLen + pos)) * loopEnv;
+                            break;
+                        }
+                        case Reverse:
+                            w = readRing (ch, (double) (sliceStartAbs - sliceLen + (sliceLen - 1 - n)));
+                            break;
+                        case HalfSpeed:
+                            w = readRing (ch, (double) (sliceStartAbs - sliceLen) + (double) n * 0.5);
+                            break;
+                        case PitchUp:
+                            w = readRing (ch, (double) (sliceStartAbs - 2 * sliceLen) + (double) n * 2.0);
+                            break;
+                        case TapeStop:
+                        {
+                            double dn = (double) n;
+                            double p = dn - (dn * dn) / (2.0 * (double) sliceLen);
+                            float env = 1.0f - (float) n / (float) sliceLen * 0.3f;
+                            w = readRing (ch, (double) (sliceStartAbs - sliceLen) + p) * env;
+                            break;
+                        }
+                        case Scatter:
+                        {
+                            int pos = n % chunk;
+                            float e = jmin (1.0f, (float) pos / 32.0f, (float) (chunk - pos) / 32.0f);
+                            int off = (scatterOffset + pos) % sliceLen;
+                            w = readRing (ch, (double) (sliceStartAbs - sliceLen + off)) * e;
+                            break;
+                        }
+                        case Gate:
+                        case None:
+                        default:
+                            w = 0.f;
+                            break;
+                    }
+                    wet[ch] = applyFx (ch, w, dsTick, rm);
+                }
+            }
+
+            for (int ch = 0; ch < numCh; ++ch)
+                outS[ch] = dry[ch] + (wet[ch] - dry[ch]) * amount;
+
+            ++sliceCounter;
         }
 
         for (int ch = 0; ch < numCh; ++ch)
-        {
-            float out = dry[ch] + (wet[ch] - dry[ch]) * amount;
-            buffer.getWritePointer (ch)[i] = out * outGain;
-        }
+            buffer.getWritePointer (ch)[i] = outS[ch] * outGain;
 
         ++writeAbs;
-        ++sliceCounter;
     }
 }
 

@@ -27,3 +27,11 @@ Bitcrush Bits, Mix, Output dB.
 Nuevos efectos: Pitch Up, Tape Stop, Scatter. Nuevas perillas: Rate Reduce, Drive, Ring Mod (+ frecuencia), Lowpass.
 Interfaz propia con perillas.
 Para actualizar: en GitHub > Add file > Upload files, subi CMakeLists.txt y las carpetas Source e installer (reemplazan a las anteriores).
+
+## Version 1.2 – secuenciador de 16 pasos
+- Barras de volumen por paso (0 = corte total) = gating ritmico.
+- Fila de modos por paso: NORM, SLOW, FAST, REV, STUT, STRCH (time-stretch sin cambiar el tono), STOP (tape stop).
+- Perillas: STRETCH (0.25x-2x), GATE LENGTH (cuanto del paso queda abierto), GATE SMOOTH (suavizado de los cortes).
+- Botones RANDOMIZE y CLEAR, y STEP RATE (1/4 a 1/32).
+- SEQUENCER ON apagado = vuelve al modo de glitch aleatorio.
+Para actualizar en GitHub: Add file > Upload files, subi CMakeLists.txt y las carpetas Source e installer.
