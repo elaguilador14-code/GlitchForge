@@ -1,0 +1,35 @@
+name: Build GlitchForge (Windows VST3 + instalador)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Compilar
+        run: cmake --build build --config Release --target GlitchForge_VST3
+
+      - name: Instalador Inno Setup
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\GlitchForge.iss
+
+      - name: Subir instalador
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlitchForge-Installer
+          path: dist/GlitchForge-Installer.exe
+
+      - name: Subir VST3 suelto
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlitchForge-VST3
+          path: build/GlitchForge_artefacts/Release/VST3/GlitchForge.vst3
