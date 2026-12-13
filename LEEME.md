@@ -22,3 +22,8 @@ Stutter (repite), Reverse (invierte), Half Speed (mitad de velocidad/pitch), Gat
 ## Parametros
 Rate (1/4-1/32), Glitch Chance, Stutter Repeats, interruptores de cada efecto,
 Bitcrush Bits, Mix, Output dB.
+
+## Version 1.1 – novedades
+Nuevos efectos: Pitch Up, Tape Stop, Scatter. Nuevas perillas: Rate Reduce, Drive, Ring Mod (+ frecuencia), Lowpass.
+Interfaz propia con perillas.
+Para actualizar: en GitHub > Add file > Upload files, subi CMakeLists.txt y las carpetas Source e installer (reemplazan a las anteriores).

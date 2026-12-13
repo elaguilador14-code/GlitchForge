@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "PluginEditor.h"
 #include <cmath>
 
 using namespace juce;
@@ -13,11 +14,26 @@ AudioProcessorValueTreeState::ParameterLayout GlitchForgeProcessor::createLayout
                  NormalisableRange<float> (0.f, 100.f, 1.f), 60.f));
     p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "repeats", 1 }, "Stutter Repeats",
                  StringArray { "1", "2", "4", "8", "16" }, 2));
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "stutter", 1 }, "Stutter", true));
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "reverse", 1 }, "Reverse", true));
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "half", 1 }, "Half Speed", true));
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "gate", 1 }, "Gate", false));
+
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "stutter", 1 },  "Stutter",   true));
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "reverse", 1 },  "Reverse",   true));
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "half", 1 },     "Half Speed", true));
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "pitchup", 1 },  "Pitch Up",  false));
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "tapestop", 1 }, "Tape Stop", false));
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "scatter", 1 },  "Scatter",   false));
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "gate", 1 },     "Gate",      false));
+
     p.push_back (std::make_unique<AudioParameterInt> (ParameterID { "bits", 1 }, "Bitcrush Bits", 4, 16, 16));
+    p.push_back (std::make_unique<AudioParameterInt> (ParameterID { "crushrate", 1 }, "Rate Reduce", 1, 32, 1));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "drive", 1 }, "Drive",
+                 NormalisableRange<float> (0.f, 1.f, 0.01f), 0.f));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "ringfreq", 1 }, "Ring Freq",
+                 NormalisableRange<float> (20.f, 2000.f, 1.f, 0.4f), 400.f));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "ringamt", 1 }, "Ring Mod",
+                 NormalisableRange<float> (0.f, 1.f, 0.01f), 0.f));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "filter", 1 }, "Lowpass",
+                 NormalisableRange<float> (200.f, 20000.f, 1.f, 0.3f), 20000.f));
+
     p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "mix", 1 }, "Mix",
                  NormalisableRange<float> (0.f, 1.f, 0.01f), 1.f));
     p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "out", 1 }, "Output dB",
@@ -32,16 +48,24 @@ GlitchForgeProcessor::GlitchForgeProcessor()
                         .withOutput ("Output", AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "PARAMS", createLayout())
 {
-    pDivision = apvts.getRawParameterValue ("division");
-    pChance   = apvts.getRawParameterValue ("chance");
-    pRepeats  = apvts.getRawParameterValue ("repeats");
-    pStutter  = apvts.getRawParameterValue ("stutter");
-    pReverse  = apvts.getRawParameterValue ("reverse");
-    pHalf     = apvts.getRawParameterValue ("half");
-    pGate     = apvts.getRawParameterValue ("gate");
-    pBits     = apvts.getRawParameterValue ("bits");
-    pMix      = apvts.getRawParameterValue ("mix");
-    pOut      = apvts.getRawParameterValue ("out");
+    pDivision  = apvts.getRawParameterValue ("division");
+    pChance    = apvts.getRawParameterValue ("chance");
+    pRepeats   = apvts.getRawParameterValue ("repeats");
+    pStutter   = apvts.getRawParameterValue ("stutter");
+    pReverse   = apvts.getRawParameterValue ("reverse");
+    pHalf      = apvts.getRawParameterValue ("half");
+    pPitchUp   = apvts.getRawParameterValue ("pitchup");
+    pTapeStop  = apvts.getRawParameterValue ("tapestop");
+    pScatter   = apvts.getRawParameterValue ("scatter");
+    pGate      = apvts.getRawParameterValue ("gate");
+    pBits      = apvts.getRawParameterValue ("bits");
+    pCrushRate = apvts.getRawParameterValue ("crushrate");
+    pDrive     = apvts.getRawParameterValue ("drive");
+    pRingFreq  = apvts.getRawParameterValue ("ringfreq");
+    pRingAmt   = apvts.getRawParameterValue ("ringamt");
+    pFilter    = apvts.getRawParameterValue ("filter");
+    pMix       = apvts.getRawParameterValue ("mix");
+    pOut       = apvts.getRawParameterValue ("out");
 }
 
 bool GlitchForgeProcessor::isBusesLayoutSupported (const BusesLayout& l) const
@@ -60,8 +84,12 @@ void GlitchForgeProcessor::prepareToPlay (double sampleRate, int)
     for (auto& r : ring)
         r.assign ((size_t) size, 0.0f);
     writeAbs = 0;
-    sliceCounter = 1 << 30; // fuerza inicio de slice
+    sliceCounter = 1 << 30;
     curMode = None;
+    held[0] = held[1] = 0.f;
+    lpZ[0] = lpZ[1] = 0.f;
+    dsCount = 0;
+    ringPhase = 0.0;
 }
 
 float GlitchForgeProcessor::readRing (int ch, double pos) const
@@ -77,22 +105,26 @@ void GlitchForgeProcessor::startSlice (int sliceLen)
 {
     sliceStartAbs = writeAbs;
     curMode = None;
+    scatterOffset = 0;
 
     if (rng.nextFloat() * 100.0f >= pChance->load())
         return;
 
-    Mode options[4];
+    Mode options[7];
     int n = 0;
-    if (pStutter->load() > 0.5f) options[n++] = Stutter;
-    if (pReverse->load() > 0.5f) options[n++] = Reverse;
-    if (pHalf->load()    > 0.5f) options[n++] = HalfSpeed;
-    if (pGate->load()    > 0.5f) options[n++] = Gate;
+    if (pStutter->load()  > 0.5f) options[n++] = Stutter;
+    if (pReverse->load()  > 0.5f) options[n++] = Reverse;
+    if (pHalf->load()     > 0.5f) options[n++] = HalfSpeed;
+    if (pPitchUp->load()  > 0.5f) options[n++] = PitchUp;
+    if (pTapeStop->load() > 0.5f) options[n++] = TapeStop;
+    if (pScatter->load()  > 0.5f) options[n++] = Scatter;
+    if (pGate->load()     > 0.5f) options[n++] = Gate;
     if (n == 0)
         return;
 
     curMode = options[rng.nextInt (n)];
 
-    int reps = 1 << (int) pRepeats->load(); // 1,2,4,8,16
+    int reps = 1 << (int) pRepeats->load();
     stutterLen = jmax (64, sliceLen / reps);
 }
 
@@ -119,7 +151,6 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
     const int maxSlice = (int) (ringMask / 2) - 8;
     const int sliceLen = jlimit (256, maxSlice, (int) (60.0 / bpm * sr * sliceBeats));
 
-    // sincroniza con la posicion del host
     if (playing && havePpq)
     {
         double frac = std::fmod (ppq / sliceBeats, 1.0);
@@ -134,9 +165,24 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
 
     const float mix = pMix->load();
     const float outGain = Decibels::decibelsToGain (pOut->load());
+
     const int bits = (int) pBits->load();
     const float levels = (float) (1 << (bits - 1));
     const bool crush = bits < 16;
+
+    const int dsFactor = jmax (1, (int) pCrushRate->load());
+
+    const float drive = pDrive->load();
+    const float dGain = 1.0f + drive * 11.0f;
+    const float dNorm = 1.0f / std::tanh (dGain);
+
+    const float ringAmt = pRingAmt->load();
+    const double ringInc = MathConstants<double>::twoPi * (double) pRingFreq->load() / sr;
+
+    const float cutoff = pFilter->load();
+    const bool useLP = cutoff < 19500.0f;
+    const float lpA = 1.0f - std::exp (-MathConstants<float>::twoPi * cutoff / (float) sr);
+
     const int fade = 128;
 
     for (int i = 0; i < numSamples; ++i)
@@ -155,6 +201,14 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
         }
         if (numCh == 1) ring[1][(size_t) (writeAbs & ringMask)] = dry[0];
 
+        const bool dsTick = (dsCount == 0);
+        dsCount = (dsCount + 1) % dsFactor;
+
+        const float rm = (float) std::sin (ringPhase);
+        ringPhase += ringInc;
+        if (ringPhase > MathConstants<double>::twoPi)
+            ringPhase -= MathConstants<double>::twoPi;
+
         float amount = 0.f;
         float wet[2] = { dry[0], dry[1] };
 
@@ -163,6 +217,10 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
             const int n = sliceCounter;
             amount = jmin (1.0f, (float) n / (float) fade,
                                   (float) (sliceLen - n) / (float) fade) * mix;
+
+            const int chunk = jmax (256, sliceLen / 4);
+            if (curMode == Scatter && (n % chunk) == 0)
+                scatterOffset = rng.nextInt (sliceLen);
 
             for (int ch = 0; ch < numCh; ++ch)
             {
@@ -174,20 +232,32 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
                         int pos = n % stutterLen;
                         float loopEnv = jmin (1.0f, (float) pos / 32.0f,
                                                     (float) (stutterLen - pos) / 32.0f);
-                        double idx = (double) (sliceStartAbs - stutterLen + pos);
-                        w = readRing (ch, idx) * loopEnv;
+                        w = readRing (ch, (double) (sliceStartAbs - stutterLen + pos)) * loopEnv;
                         break;
                     }
                     case Reverse:
+                        w = readRing (ch, (double) (sliceStartAbs - sliceLen + (sliceLen - 1 - n)));
+                        break;
+                    case HalfSpeed:
+                        w = readRing (ch, (double) (sliceStartAbs - sliceLen) + (double) n * 0.5);
+                        break;
+                    case PitchUp:
+                        w = readRing (ch, (double) (sliceStartAbs - 2 * sliceLen) + (double) n * 2.0);
+                        break;
+                    case TapeStop:
                     {
-                        double idx = (double) (sliceStartAbs - sliceLen + (sliceLen - 1 - n));
-                        w = readRing (ch, idx);
+                        double dn = (double) n;
+                        double p = dn - (dn * dn) / (2.0 * (double) sliceLen);
+                        float env = 1.0f - (float) n / (float) sliceLen * 0.3f;
+                        w = readRing (ch, (double) (sliceStartAbs - sliceLen) + p) * env;
                         break;
                     }
-                    case HalfSpeed:
+                    case Scatter:
                     {
-                        double idx = (double) (sliceStartAbs - sliceLen) + (double) n * 0.5;
-                        w = readRing (ch, idx);
+                        int pos = n % chunk;
+                        float e = jmin (1.0f, (float) pos / 32.0f, (float) (chunk - pos) / 32.0f);
+                        int off = (scatterOffset + pos) % sliceLen;
+                        w = readRing (ch, (double) (sliceStartAbs - sliceLen + off)) * e;
                         break;
                     }
                     case Gate:
@@ -195,8 +265,24 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
                         w = 0.f;
                         break;
                 }
+
+                // --- efectos de sonido sobre la parte glitcheada ---
+                if (dsFactor > 1)
+                {
+                    if (dsTick) held[ch] = w;
+                    w = held[ch];
+                }
                 if (crush)
                     w = std::round (w * levels) / levels;
+                if (ringAmt > 0.0f)
+                    w = w * (1.0f - ringAmt) + w * rm * ringAmt;
+                if (drive > 0.0f)
+                    w = std::tanh (w * dGain) * dNorm;
+                if (useLP)
+                {
+                    lpZ[ch] += lpA * (w - lpZ[ch]);
+                    w = lpZ[ch];
+                }
                 wet[ch] = w;
             }
         }
@@ -214,7 +300,7 @@ void GlitchForgeProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&
 
 AudioProcessorEditor* GlitchForgeProcessor::createEditor()
 {
-    return new GenericAudioProcessorEditor (*this);
+    return new GlitchForgeEditor (*this);
 }
 
 void GlitchForgeProcessor::getStateInformation (MemoryBlock& dest)
